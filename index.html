@@ -2692,7 +2692,8 @@ function renderBackupView(data, fileName) {
 
 // Compute status for a dispatch item against a given backup's own returns array (not the live db).
 function bkvGetStatus(item, returnsArr) {
-  if (returnsArr.find(r => (item.tid && r.tid === item.tid) || (item.serial && r.serial === item.serial))) return 'RETURNED';
+  if (!returnsArr._match) Object.defineProperty(returnsArr, '_match', { value: matchReturns(_bkvData.dispatch, returnsArr) });
+  if (returnsArr._match.byDispatch.has(item)) return 'RETURNED';
   const t = new Date(); t.setHours(0,0,0,0);
   if (!item.dueDate) return 'PENDING';
   return new Date(item.dueDate) < t ? 'OVERDUE' : 'PENDING';
@@ -2970,35 +2971,161 @@ function linkedDesc(r) {
   return (match && match.desc) || '';
 }
 
-// Lookup table of the Return Log, rebuilt at most once per screen update
+/* ============================================================
+   RETURN MATCHING: one return record closes exactly ONE dispatch.
+   So the same TID can be sent out again later, and a second
+   return for the same item is detected as a duplicate.
+   ============================================================ */
+const normKey = v => String(v || '').trim().toLowerCase();
+
+function matchReturns(dispatch, returns) {
+  const byDispatch = new Map(), used = new Set();
+  const byUid = new Map(), bySerial = new Map(), byTid = new Map();
+  const add = (map, k, v) => { if (k) { if (!map.has(k)) map.set(k, []); map.get(k).push(v); } };
+  dispatch.forEach(d => {
+    if (d.uid) byUid.set(d.uid, d);
+    add(bySerial, normKey(d.serial), d);
+    add(byTid, normKey(d.tid), d);
+  });
+  const link = (d, r) => { byDispatch.set(d, r); used.add(r); };
+  const rest = [];
+  // 1) returns that remember which dispatch they closed
+  returns.forEach(r => {
+    if (!r.dispatchUid) { rest.push(r); return; }
+    const d = byUid.get(r.dispatchUid);
+    if (!d) return; // that dispatch was removed
+    if (!looseEq(d.tid, r.tid) && !looseEq(d.serial, r.serial)) { rest.push(r); return; } // edited since
+    if (!byDispatch.has(d)) link(d, r);
+  });
+  // 2) older / manual returns: match by serial, then TID + item type
+  rest.sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))).forEach(r => {
+    const open = d => !byDispatch.has(d) && !(d.date && r.date && r.date < d.date);
+    const rank = (a, b) =>
+      (b.date === r.dispatchDate) - (a.date === r.dispatchDate) ||
+      String(a.date || '').localeCompare(String(b.date || ''));
+    let list = (bySerial.get(normKey(r.serial)) || []).filter(open);
+    if (!list.length) list = (byTid.get(normKey(r.tid)) || []).filter(d => open(d) && sameItemType(d.itemType, r.itemType));
+    if (list.length) link(list.sort(rank)[0], r);
+  });
+  return { byDispatch, used };
+}
+
 let _retIdx = null;
 function returnIndex() {
-  if (_retIdx && _retIdx.src === db.returns && _retIdx.len === db.returns.length) return _retIdx;
-  const serials = new Set(), tids = new Map();
-  db.returns.forEach(r => {
-    if (r.serial) serials.add(r.serial);
-    if (r.tid) { if (!tids.has(r.tid)) tids.set(r.tid, []); tids.get(r.tid).push(r.itemType); }
-  });
-  _retIdx = { src: db.returns, len: db.returns.length, serials, tids };
+  if (_retIdx && _retIdx.d === db.dispatch && _retIdx.r === db.returns &&
+      _retIdx.dl === db.dispatch.length && _retIdx.rl === db.returns.length) return _retIdx;
+  _retIdx = { d: db.dispatch, r: db.returns, dl: db.dispatch.length, rl: db.returns.length,
+              ...matchReturns(db.dispatch, db.returns) };
   setTimeout(() => { _retIdx = null; }, 0);
   return _retIdx;
 }
 
 function getStatus(item) {
-  // A TID can have several different items dispatched against it (terminal,
-  // battery, cable, etc.), each returned separately — so a return record
-  // must match on serial, OR on TID **and** item type, to count as this
-  // specific item coming back. Matching on TID alone would incorrectly mark
-  // every sibling item under that TID as returned the moment any one of
-  // them was.
-  const idx = returnIndex();
-  const sameTid = item.tid ? idx.tids.get(item.tid) : null;
-  const returned = (item.serial && idx.serials.has(item.serial)) ||
-    (sameTid && sameTid.some(type => sameItemType(type, item.itemType)));
-  if (returned) return 'RETURNED';
+  if (returnIndex().byDispatch.has(item)) return 'RETURNED';
   const t = new Date(); t.setHours(0,0,0,0);
   if (!item.dueDate) return 'PENDING';
   return new Date(item.dueDate) < t ? 'OVERDUE' : 'PENDING';
+}
+
+/* ============================================================
+   ONE-CLICK RETURN + UNDO + DUPLICATE CHECK
+   ============================================================ */
+function localToday() {
+  const n = new Date();
+  return new Date(n.getTime() - n.getTimezoneOffset() * 60000).toISOString().split('T')[0];
+}
+
+// Finds the dispatch a new return should close, or explains why there is none
+function checkReturn(tid, serial, itemType) {
+  const same = db.dispatch.filter(d => looseEq(d.tid, tid) && sameItemType(d.itemType, itemType));
+  const open = same.filter(d => getStatus(d) !== 'RETURNED');
+  if (open.length) return { dispatch: open.find(d => looseEq(d.serial, serial)) || open[0] };
+  if (!same.length) return { error: 'No dispatch found for this TID and Item Type' };
+  const prev = returnIndex().byDispatch.get(same[same.length - 1]);
+  return { error: `DUPLICATE: already returned on ${fmtDate(prev.date)} (${prev.tech || '—'})` };
+}
+
+function openQuickReturn(uid) {
+  const d = db.dispatch.find(x => x.uid === uid);
+  if (!d) return;
+  if (getStatus(d) === 'RETURNED') { showToast('Already returned', true); renderDispatch(); return; }
+  const admins = db.staff.filter(s=>s.role==='DATA ENTRY STAFF'&&s.active==='YES').map(s=>s.name);
+  const last = localStorage.getItem('cba_last_enteredby') || '';
+  document.getElementById('modal-title').innerHTML = '↩ Confirm Return';
+  document.getElementById('modal-body').innerHTML = `
+    <div class="info-box" style="font-size:13px;line-height:1.8">
+      <strong>${esc(d.tid || d.serial || '—')}</strong> · ${esc(d.merchant || '—')}<br>
+      ${esc(d.itemType || '—')}${d.desc ? ' · ' + esc(d.desc) : ''}<br>
+      Serial: ${esc(d.serial || '—')} · Technician: <strong>${esc(d.tech || '—')}</strong><br>
+      Sent: ${fmtDate(d.date)}
+    </div>
+    <div class="form-grid">
+      <div class="form-group"><label class="form-label">Condition</label>
+        <select class="form-select" id="q-condition">${['Broken','Faulty','Dead','Damaged','Other'].map(c=>`<option>${c}</option>`).join('')}</select></div>
+      <div class="form-group"><label class="form-label">Entered By</label>
+        <select class="form-select" id="q-enteredby"><option value="">Select…</option>${admins.map(a=>`<option${a===last?' selected':''}>${esc(a)}</option>`).join('')}</select></div>
+      <div class="form-group full"><label class="form-label">Remarks</label>
+        <input class="form-input" type="text" id="q-remarks" placeholder="Optional"></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" id="q-confirm">✅ Confirm Return</button>
+    </div>`;
+  document.getElementById('q-confirm').onclick = () => confirmQuickReturn(uid);
+  document.getElementById('modal-overlay').classList.add('open');
+}
+
+function confirmQuickReturn(uid) {
+  const d = db.dispatch.find(x => x.uid === uid);
+  // checked again here: double-click, or another computer returned it meanwhile
+  if (!d || getStatus(d) === 'RETURNED') { closeModal(); showToast('Already returned', true); renderDispatch(); return; }
+  const today = localToday();
+  if (d.date && today < d.date) { showToast('Dispatch date is in the future. Please correct it first.', true); return; }
+  const g = id => document.getElementById(id).value;
+  const e = {
+    date: today, time: new Date().toTimeString().slice(0,5),
+    tid: d.tid || '', serial: d.serial || '', merchant: d.merchant || '', tech: d.tech || '',
+    itemType: d.itemType || '', desc: d.desc || '', condition: g('q-condition'),
+    remarks: g('q-remarks').trim(), dispatchDate: d.date || '', enteredBy: g('q-enteredby'),
+    dispatchUid: d.uid,
+  };
+  if (e.enteredBy) localStorage.setItem('cba_last_enteredby', e.enteredBy);
+  db.returns.push(e);
+  ensureLogUids();
+  closeModal(); renderOverview(); renderDispatch(); saveDb();
+  showUndoToast('Return logged: ' + (e.tid || e.serial), () => removeReturn(e.uid));
+}
+
+function removeReturn(uid) {
+  const i = db.returns.findIndex(r => r.uid === uid);
+  if (i === -1) return;
+  db.returns.splice(i, 1);
+  closeModal(); renderOverview(); renderActiveTab(); saveDb();
+  showToast('↶ Return undone. Item is pending again.');
+}
+
+function undoReturn(uid) {
+  const r = db.returns.find(x => x.uid === uid);
+  if (r && confirm(`Undo this return?\n\n${r.tid || r.serial} · ${r.itemType || '—'} · ${r.tech || '—'}\nReturned: ${fmtDate(r.date)}`)) removeReturn(uid);
+}
+
+function undoReturnOfDispatch(uid) {
+  const d = db.dispatch.find(x => x.uid === uid);
+  const r = d && returnIndex().byDispatch.get(d);
+  if (r) undoReturn(r.uid);
+}
+
+function showUndoToast(msg, onUndo) {
+  showToast(msg);
+  const t = document.getElementById('toast');
+  const b = document.createElement('button');
+  b.className = 'btn btn-ghost btn-xs';
+  b.style.marginLeft = '8px';
+  b.textContent = '↶ UNDO';
+  b.onclick = () => { t.classList.remove('show'); onUndo(); };
+  document.getElementById('toast-msg').appendChild(b);
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.classList.remove('show'), 10000);
 }
 
 function fmtDate(d) {
@@ -3100,9 +3227,7 @@ function renderOverview() {
   // usually a typo in the Return Log, a duplicate return entry, or a return
   // logged for a dispatch record that was since edited/deleted. These are
   // the reason raw db.returns.length can drift from the reconciled numbers.
-  const orphanReturns = db.returns.filter(r =>
-    !db.dispatch.some(d => (r.tid && d.tid === r.tid) || (r.serial && d.serial === r.serial))
-  );
+  const orphanReturns = db.returns.filter(r => !returnIndex().used.has(r));
 
   document.getElementById('kpi-total').textContent       = db.dispatch.length;
   document.getElementById('kpi-returned').textContent    = returnedItems.length;
@@ -3118,7 +3243,7 @@ function renderOverview() {
   if (mismatchEl) {
     if (orphanReturns.length > 0) {
       mismatchEl.style.display = '';
-      mismatchEl.textContent = `⚠️ ${orphanReturns.length} entr${orphanReturns.length===1?'y':'ies'} in the Return Log ${orphanReturns.length===1?'doesn\'t':'don\'t'} match any dispatch record (${db.returns.length} logged in total) — click to see which.`;
+      mismatchEl.textContent = `⚠️ ${orphanReturns.length} entr${orphanReturns.length===1?'y':'ies'} in the Return Log ${orphanReturns.length===1?'doesn\'t':'don\'t'} close any dispatch record, duplicate or wrong entry (${db.returns.length} logged in total) — click to see which.`;
     } else {
       mismatchEl.style.display = 'none';
     }
@@ -3313,6 +3438,7 @@ function showOrphanReturns() {
           </div>
         </div>
         <button class="btn btn-primary" style="font-size:11px;padding:6px 10px" onclick="closeModal();openEditModal('return',${idx})">✏️ Fix This Entry</button>
+        <button class="btn btn-danger-outline btn-sm" onclick="undoReturn('${esc(r.uid)}')">🗑 Remove</button>
       </div>
       ${isDuplicate ? `<div style="margin-top:8px;font-size:11px;color:var(--warn)">⚠️ This TID/Serial appears ${dupes.length} times in the Return Log — looks like a duplicate entry. Consider editing/removing the extra one.</div>` : ''}
       ${suggestion ? `<div style="margin-top:8px;font-size:11px;color:var(--text-muted)">💡 Closest dispatch TID on record: <strong>${esc(suggestion.dispatch.tid)}</strong> (dispatched to ${esc(suggestion.dispatch.tech||'—')}) — possible typo?</div>` : ''}
@@ -3322,7 +3448,7 @@ function showOrphanReturns() {
   document.getElementById('modal-title').innerHTML = `⚠️ ${orphans.length} Unmatched Return${orphans.length===1?'':'s'}`;
   document.getElementById('modal-body').innerHTML = `
     <div style="font-size:12px;color:var(--text-dim);margin-bottom:12px">
-      These rows are in the Return Log but don't match any TID or Serial in the Dispatch Log, so they can't be reconciled into "Total Returned". Fix the TID/Serial (typo) or remove the row if it's a duplicate.
+      These returns don't close any dispatch: a duplicate, a wrong TID/Serial or item type, or a return date before the dispatch date. Fix the entry, or remove it if it's a duplicate.
     </div>
     ${rows}
     <div class="modal-actions">
@@ -3419,6 +3545,9 @@ function renderDispatch() {
       <td class="text-dim" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(d.notes||'')}">${esc(d.notes||'—')}</td>
       <td class="text-dim">${esc(d.enteredBy||'—')}</td>
       <td><div style="display:flex;gap:4px;align-items:center">
+        ${st==='RETURNED'
+          ? `<button class="btn btn-ghost btn-xs" title="Returned by mistake? Undo it" onclick="undoReturnOfDispatch('${esc(d.uid)}')">↶ Undo</button>`
+          : `<button class="btn btn-export btn-xs" title="Mark as returned" onclick="openQuickReturn('${esc(d.uid)}')">↩ Return</button>`}
         <button class="row-del-btn row-edit-btn" data-log="dispatch" data-idx="${idx}" title="Edit record" onclick="openEditModal('dispatch',${idx});event.stopPropagation()">✏️</button>
         <button class="row-del-btn" data-log="dispatch" data-idx="${idx}" title="Delete record">🗑</button>
       </div></td>`;
@@ -3472,6 +3601,7 @@ function renderReturns() {
       <td class="text-dim">${esc(r.enteredBy||'—')}</td>
       <td><div style="display:flex;gap:4px;align-items:center">
         <button class="row-del-btn row-edit-btn" data-log="return" data-idx="${idx}" title="Edit record" onclick="openEditModal('return',${idx});event.stopPropagation()">✏️</button>
+        <button class="btn btn-ghost btn-xs" title="Undo this return" onclick="undoReturn('${esc(r.uid)}')">↶ Undo</button>
       </div></td>`;
   });
   refreshScrollHint('return-scroll-wrap', 'return-scroll-hint');
@@ -4282,7 +4412,7 @@ function openEntryModal(type) {
         </div>
         <div class="form-group">
           <label class="form-label">Item Type</label>
-          <input class="form-input" type="text" id="r-itemtype" placeholder="e.g. Power Adapter" oninput="autoFillFromTID()">
+          <input class="form-input" type="text" id="r-itemtype" placeholder="e.g. Power Adapter" oninput="autoFillFromTID(true)">
         </div>
         <div class="form-group">
           <label class="form-label">Description</label>
@@ -4333,7 +4463,7 @@ function updateDispatchInfoHeader() {
 }
 
 // Auto-fill return fields when TID is typed (also updates info header)
-function autoFillFromTID() {
+function autoFillFromTID(fromItemType) {
   const tid    = document.getElementById('r-tid').value.trim();
   const hint   = document.getElementById('tid-hint');
   const hdr    = document.getElementById('return-info-header');
@@ -4356,7 +4486,9 @@ function autoFillFromTID() {
     if (candidates.length > 1) {
       hint.textContent += ` · ⚠ ${candidates.length} items under this TID (${candidates.map(d=>d.itemType||'—').join(', ')}) — check Item Type is correct`;
     }
-    document.getElementById('r-itemtype').value = match.itemType || '';
+    if (!fromItemType) document.getElementById('r-itemtype').value = match.itemType || '';
+    const chk = checkReturn(tid, match.serial, document.getElementById('r-itemtype').value);
+    if (chk.error) { hint.style.color = 'var(--danger)'; hint.textContent = '⚠️ ' + chk.error; }
     if (match.date)     document.getElementById('r-dispatchdate').value = match.date;
     if (match.serial)   document.getElementById('r-serial').value = match.serial;
     if (match.merchant) document.getElementById('r-merchant').value = match.merchant;
@@ -4461,14 +4593,20 @@ function saveReturn() {
   const tid  = document.getElementById('r-tid').value.trim();
   const inp  = document.getElementById('r-tid');
   const tech = document.getElementById('r-tech').value;
-  if (!db.dispatch.find(d => d.tid === tid)) {
+  if (!db.dispatch.find(d => looseEq(d.tid, tid))) {
     inp.classList.add('input-error');
     showToast('TID not found in Dispatch Log', true);
     return;
   }
   inp.classList.remove('input-error');
   if (!tech) { showToast('Technician is required', true); return; }
+  const found = checkReturn(tid, document.getElementById('r-serial').value, document.getElementById('r-itemtype').value);
+  if (found.error) { inp.classList.add('input-error'); showToast('⚠️ ' + found.error, true); return; }
+  const rDate = document.getElementById('r-date').value;
+  if (!rDate || (found.dispatch.date && rDate < found.dispatch.date)) { showToast('Return date cannot be empty or before the dispatch date', true); return; }
+  ensureLogUids();
   const e = {
+    dispatchUid:  found.dispatch.uid,
     date:         document.getElementById('r-date').value,
     time:         document.getElementById('r-time').value,
     tid,
@@ -4650,11 +4788,10 @@ function clearReturnedRecords(months) {
     if (inScope && getStatus(d) === 'RETURNED') toRemove.push(d);
     else keptDispatch.push(d);
   });
+  const matched = returnIndex().byDispatch;
+  const goneReturns = new Set(toRemove.map(d => matched.get(d)));
   db.dispatch = keptDispatch;
-  db.returns = db.returns.filter(r => !toRemove.some(d =>
-    (d.serial && r.serial === d.serial) ||
-    (d.tid && r.tid === d.tid && sameItemType(r.itemType, d.itemType))
-  ));
+  db.returns = db.returns.filter(r => !goneReturns.has(r));
   return toRemove.length;
 }
 
@@ -5043,6 +5180,14 @@ function saveEdit(logType, idx) {
     const tid  = g('e-tid').trim();
     const tech = g('e-tech');
     if (!g('e-date') || !tid || !tech) { showToast('Date, TID & Technician are required', true); return; }
+    const next = { ...r, date: g('e-date'), tid, serial: g('e-serial').trim(), itemType: g('e-itemtype').trim() };
+    const moved = ['tid','serial','itemType'].some(k => next[k] !== (r[k] || ''));
+    if (moved) delete next.dispatchUid;
+    if (moved || next.date !== r.date) {
+      const trial = matchReturns(db.dispatch, db.returns.map(x => x === r ? next : x));
+      if (!trial.used.has(next)) { showToast('⚠️ Not saved: no unreturned dispatch matches this (duplicate or wrong TID/date)', true); return; }
+    }
+    if (moved) delete r.dispatchUid;
     r.date         = g('e-date');
     r.time         = g('e-time');
     r.tid          = tid;
@@ -5056,6 +5201,7 @@ function saveEdit(logType, idx) {
     r.remarks      = g('e-remarks').trim();
     r.enteredBy    = g('e-enteredby');
   }
+  _retIdx = null;
   closeModal(); renderOverview();
   if (logType==='dispatch') renderDispatch(); else renderReturns();
   showToast('✅ Record updated!'); saveDb();
