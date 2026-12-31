@@ -23,7 +23,7 @@
 <!-- Firebase -->
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-  import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, deleteDoc } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+  import { getFirestore, doc, getDocFromServer, getDocsFromServer, onSnapshot, collection, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
   // ── PASTE YOUR FIREBASE CONFIG HERE ──────────────────────────
   const firebaseConfig = {
@@ -38,64 +38,134 @@
 
   const app = initializeApp(firebaseConfig);
   const firestore = getFirestore(app);
-  const DB_DOC = doc(firestore, "cba_tracker", "main");
+  /* ------------------------------------------------------------
+     STORAGE LAYOUT v2
+     One Firestore document is capped at 1 MB, so the data is split
+     into many small documents inside the same "cba_tracker"
+     collection:
+       v2_index                  -> nextId + number of parts
+       v2_dispatch_0, _1, ...    -> dispatch records
+       v2_returns_0, ...         -> return records
+       v2_staff_0, ...           -> staff
+     The old "main" document is never modified: it stays as a frozen
+     copy of the data as it was on the day of the upgrade.
+     ------------------------------------------------------------ */
+  const COL = collection(firestore, "cba_tracker");
+  const ref = id => doc(firestore, "cba_tracker", id);
+  const KEYS = ["staff", "dispatch", "returns"];
+  const MAX_BYTES = 300000, MAX_ITEMS = 500;
 
-  // Expose Firestore helpers to global scope so the rest of the script can use them
-  window._fbSave = async function(data) {
-    try {
-      await setDoc(DB_DOC, data);
-    } catch(e) {
+  // Key-order independent JSON, so "did this change?" is reliable
+  const stable = v => JSON.stringify(v, (k, x) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x);
+
+  let remoteIndex = null;     // last known v2_index
+  let remoteParts = {};       // last known part id -> stable JSON
+  let oldAppWarned = false;
+
+  function split(items) {
+    const parts = []; let cur = [], size = 0;
+    for (const it of items) {
+      const b = new Blob([JSON.stringify(it)]).size + 1;
+      if (cur.length && (size + b > MAX_BYTES || cur.length >= MAX_ITEMS)) { parts.push(cur); cur = []; size = 0; }
+      cur.push(it); size += b;
+    }
+    if (cur.length) parts.push(cur);
+    return parts;
+  }
+
+  // Build {staff,dispatch,returns,nextId} from a set of documents.
+  // Returns null if any part is missing (never accept partial data).
+  function assemble(docs) {
+    const index = docs.v2_index;
+    if (!index) return null;
+    const out = { nextId: index.nextId || 1 }, parts = {};
+    for (const key of KEYS) {
+      out[key] = [];
+      for (let i = 0; i < (index.parts[key] || 0); i++) {
+        const id = `v2_${key}_${i}`;
+        if (!docs[id]) return null;
+        out[key].push(...docs[id].items);
+        parts[id] = stable(docs[id].items);
+      }
+    }
+    remoteIndex = index; remoteParts = parts;
+    return out;
+  }
+
+  // Writes only the parts that changed, all in one atomic batch
+  async function write(data, extraIndex) {
+    const batch = writeBatch(firestore);
+    const index = { ...(remoteIndex || {}), ...(extraIndex || {}), parts: { ...((remoteIndex || {}).parts || {}) } };
+    if (data.nextId) index.nextId = data.nextId;
+    const next = { ...remoteParts };
+    for (const key of KEYS) {
+      if (!data[key]) continue;
+      const parts = split(data[key]);
+      parts.forEach((items, i) => {
+        const id = `v2_${key}_${i}`, json = stable(items);
+        if (next[id] !== json) { batch.set(ref(id), { items: JSON.parse(json) }); next[id] = json; }
+      });
+      for (let i = parts.length; i < (index.parts[key] || 0); i++) {
+        batch.delete(ref(`v2_${key}_${i}`)); delete next[`v2_${key}_${i}`];
+      }
+      index.parts[key] = parts.length;
+    }
+    batch.set(ref("v2_index"), index);
+    remoteIndex = index; remoteParts = next;
+    try { await batch.commit(); }
+    catch (e) { remoteParts = {}; throw e; }   // rewrite everything next time
+  }
+
+  window._fbSave = window._fbSavePartial = async function(data) {
+    if (window._loadFailed) return;
+    try { await write(data); }
+    catch(e) {
       console.error("Firebase save error:", e);
       showToast("⚠️ Save failed: " + e.message, true);
     }
   };
 
-  // Partial update — only touches the specific fields passed in, so it can
-  // NEVER overwrite staff/dispatch/returns with stale/empty local data. Used
-  // by the background PARTS REQUEST sheet sync, which runs independently of
-  // (and shouldn't be able to clobber) the rest of the app's data.
-  window._fbSavePartial = async function(fields) {
-    try {
-      await updateDoc(DB_DOC, fields);
-    } catch(e) {
-      console.error("Firebase partial save error:", e);
-      // Fall back to a full save only if the doc doesn't exist yet at all
-      if (String(e.message||'').toLowerCase().includes('no document to update')) {
-        try { await setDoc(DB_DOC, fields, { merge: true }); }
-        catch(e2) { console.error("Firebase partial save fallback error:", e2); }
-      }
-    }
-  };
-
+  // Throws on failure, so the app blocks saving instead of treating
+  // an unreadable database as an empty one.
   window._fbLoad = async function() {
-    try {
-      const snap = await getDoc(DB_DOC);
-      return snap.exists() ? snap.data() : null;
-    } catch(e) {
-      console.error("Firebase load error:", e);
-      showToast("⚠️ Load failed: " + e.message, true);
-      return null;
+    const snap = await getDocsFromServer(COL);
+    const docs = {};
+    snap.forEach(d => { docs[d.id] = d.data(); });
+    if (docs.v2_index) {
+      const data = assemble(docs);
+      if (!data) throw new Error("Some data parts are missing");
+      return data;
     }
+    // First run after the upgrade: copy the old single document across
+    const old = docs.main;
+    if (!old) return null;
+    const data = { staff: old.staff || [], dispatch: old.dispatch || [], returns: old.returns || [], nextId: old.nextId || 1 };
+    await write(data, { legacy: stable(old).length, migratedAt: new Date().toISOString() });
+    return data;
   };
 
   // Real-time listener: update db and re-render when another tab/user saves
-  onSnapshot(DB_DOC, (snap) => {
-    if (!snap.exists() || !window._dbReady) return;
-    const remote = snap.data();
-    window._loadFailed = false;
-    // Only apply if it differs from local (avoid echo of own saves)
-    // NOTE: "requests" (Bank Requests) is intentionally excluded — that data
-    // lives only in the PARTS REQUEST Google Sheet, never in Firebase.
-    if (JSON.stringify(remote) === JSON.stringify({staff: db.staff, dispatch: db.dispatch, returns: db.returns, nextId: db.nextId})) return;
-    db.staff    = remote.staff    || [];
-    db.dispatch = remote.dispatch || [];
-    db.returns  = remote.returns  || [];
-    db.nextId   = remote.nextId   || 1;
-    renderOverview();
-    renderDispatch();
-    renderRequests();
+  onSnapshot(COL, (snap) => {
+    if (!window._dbReady || window._loadFailed) return;
+    if (snap.metadata.fromCache && !snap.metadata.hasPendingWrites) return;
+    const docs = {};
+    snap.forEach(d => { docs[d.id] = d.data(); });
+    // A terminal still running the old file writes to "main"
+    if (!oldAppWarned && docs.main && docs.v2_index && docs.v2_index.legacy && stable(docs.main).length !== docs.v2_index.legacy) {
+      oldAppWarned = true;
+      alert("A computer is still using the OLD version of this app. Its new entries are NOT visible here. Replace the old file on every computer.");
+    }
+    if (snap.metadata.hasPendingWrites) return;   // our own save
+    const remote = assemble(docs);
+    if (!remote) return;
+    const local = { nextId: db.nextId, staff: db.staff, dispatch: db.dispatch, returns: db.returns };
+    if (stable(remote) === stable(local)) return;
+    Object.assign(db, remote);
+    renderActiveTab();
     showToast("🔄 Data synced from cloud");
-  });
+  }, e => console.error("Firebase listener error:", e));
 
   // Signal that Firebase module is ready
   window._fbReady = true;
@@ -792,59 +862,6 @@ header {
 @keyframes toastIn { from{opacity:0;transform:translateY(12px) scale(0.95)} to{opacity:1;transform:translateY(0) scale(1)} }
 
 /* ============================================================
-   OVERDUE BANK REQUEST ALERT
-   Bottom-right floating card — same corner as the small status
-   toast above, but sits a bit higher so the two never overlap.
-   The outer wrapper has NO background and no pointer-events, so
-   it never blocks clicks on the rest of the page; only the card
-   itself is interactive. This makes it a non-blocking heads-up
-   rather than a disruptive modal that interrupts other work.
-   ============================================================ */
-.overdue-toast {
-  position: fixed; bottom: 27px; right: 4px;
-  z-index: 500; width: 340px; max-width: calc(100vw - 32px);
-  display: none; pointer-events: none;
-}
-.overdue-toast.show { display: block; animation: toastIn 0.3s cubic-bezier(0.34,1.56,0.64,1); }
-.overdue-toast-card {
-  pointer-events: auto;
-  background: var(--surface);
-  border: 1px solid rgba(239,68,68,0.45);
-  border-radius: 14px;
-  padding: 16px 18px;
-  box-shadow: var(--shadow-lg);
-}
-.overdue-toast-head {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 14px; font-weight: 700; color: var(--danger);
-  margin-bottom: 8px;
-}
-.overdue-toast-desc { font-size: 12px; color: var(--text-muted); line-height: 1.5; margin-bottom: 10px; }
-.overdue-toast-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
-.overdue-toast-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  background: rgba(239,68,68,0.06); border: 1px solid rgba(239,68,68,0.2);
-  border-radius: 9px; padding: 8px 10px;
-}
-.overdue-toast-item-main { min-width: 0; }
-.overdue-toast-item-tid { font-family:'DM Mono',monospace; font-weight: 700; font-size: 12px; color: var(--text); }
-.overdue-toast-item-sub { font-size: 10px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.overdue-toast-item-age { font-size: 11px; font-weight: 700; color: var(--danger); white-space: nowrap; flex-shrink: 0; }
-.overdue-toast-more { font-size: 11px; color: var(--text-dim); text-align: center; margin: 0 0 12px; }
-.overdue-toast-actions { display: flex; gap: 8px; }
-.overdue-toast-btn {
-  flex: 1; border: 1px solid var(--border2); background: var(--surface2); color: var(--text);
-  border-radius: 9px; padding: 9px 12px; font-size: 12px; font-weight: 600;
-  cursor: pointer; font-family: 'Sora', sans-serif; transition: var(--transition);
-}
-.overdue-toast-btn:hover { background: var(--surface3); }
-.overdue-toast-btn-primary {
-  background: linear-gradient(135deg, var(--accent), var(--accent2));
-  border: none; color: #04140f;
-}
-.overdue-toast-btn-primary:hover { filter: brightness(1.08); }
-
-/* ============================================================
    RESPONSIVE
    ============================================================ */
 @media (max-width: 900px) {
@@ -939,6 +956,41 @@ header {
 .chip-returned  { background: rgba(16,185,129,0.12); color: var(--success); border: 1px solid rgba(16,185,129,0.25); }
 .chip-pending   { background: rgba(245,158,11,0.12);  color: var(--warn);    border: 1px solid rgba(245,158,11,0.25); }
 .chip-overdue   { background: rgba(239,68,68,0.15);   color: var(--danger);  border: 1px solid rgba(239,68,68,0.3); }
+
+
+/* ============================================================
+   UI REFRESH
+   ============================================================ */
+body { -webkit-font-smoothing: antialiased; padding-bottom: 36px; }
+body::before { display: none; }
+header { margin-bottom: 18px; padding-bottom: 16px; }
+.menu { position: relative; }
+.menu summary { list-style: none; }
+.menu summary::-webkit-details-marker { display: none; }
+.menu-list {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 150; min-width: 220px;
+  display: flex; flex-direction: column; gap: 6px; padding: 8px;
+  background: var(--surface); border: 1px solid var(--border2); border-radius: 12px; box-shadow: var(--shadow-lg);
+}
+.menu-list .btn { justify-content: flex-start; width: 100%; }
+.storage-gauge { cursor: pointer; }
+.nav-tabs { position: sticky; top: 8px; z-index: 100; margin-bottom: 22px; }
+.kpi-card { padding: 18px 20px; }
+.kpi-value { font-size: 34px; letter-spacing: -1px; }
+.card, .kpi-card, .tech-card { box-shadow: 0 1px 3px rgba(0,0,0,0.18); }
+.kpi-card:hover, .tech-card:hover, .action-item:hover { transform: none; }
+.data-table { font-size: 12.5px; }
+.data-table td { padding: 11px 12px; }
+.data-table td.mono:first-child { white-space: nowrap; }
+.table-scroll { max-height: 68vh; overflow: auto; }
+.data-table thead th { position: sticky; top: 0; z-index: 2; }
+.data-table thead th:last-child { z-index: 3; }
+.btn:focus-visible, .tab-btn:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 600px) {
+  .action-bar > * { flex: 1 1 140px; }
+  .action-bar .search-input { flex-basis: 100%; }
+  .menu-list { right: auto; left: 0; }
+}
 
 /* ============================================================
    PDF REPORT — PRINT STYLES
@@ -1275,14 +1327,20 @@ header {
         <button class="theme-btn" id="btn-dark" onclick="setTheme('dark')" title="Dark mode">🌙</button>
         <button class="theme-btn" id="btn-light" onclick="setTheme('light')" title="Light mode">☀️</button>
       </div>
-      <button class="btn btn-export btn-sm" onclick="openExportModal()">⬇ Export Excel</button>
-      <button class="btn btn-pdf btn-sm" onclick="openPdfModal()">📄 Export PDF</button>
-      <button class="btn btn-backup btn-sm" onclick="downloadBackup()" title="Save a backup file to your computer">💾 Backup</button>
-      <button class="btn btn-view-backup btn-sm" onclick="triggerViewBackup()" title="Open and view a saved backup file">👁 View Backup</button>
-      <button class="btn btn-danger-outline btn-sm" onclick="triggerRestoreBackup()" title="Restore the live app from a saved backup file">⬆ Restore Backup</button>
+      <details class="menu">
+        <summary class="btn btn-ghost btn-sm">🗂 Export &amp; Backup ▾</summary>
+        <div class="menu-list">
+          <button class="btn btn-export btn-sm" onclick="openExportModal()">⬇ Export Excel</button>
+          <button class="btn btn-pdf btn-sm" onclick="openPdfModal()">📄 Export PDF</button>
+          <button class="btn btn-backup btn-sm" onclick="downloadBackup()" title="Save a backup file to your computer">💾 Backup</button>
+          <button class="btn btn-view-backup btn-sm" onclick="triggerViewBackup()" title="Open and view a saved backup file">👁 View Backup</button>
+          <button class="btn btn-danger-outline btn-sm" onclick="triggerRestoreBackup()" title="Restore the live app from a saved backup file">⬆ Restore Backup</button>
+          <button class="btn btn-backup btn-sm" onclick="runDriveBackup(true)">☁️ Back up to Drive now</button>
+        </div>
+      </details>
       <input type="file" id="backup-file-input" accept="application/json,.json" style="display:none" onchange="handleViewBackupFile(event)">
       <input type="file" id="restore-file-input" accept="application/json,.json" style="display:none" onchange="handleRestoreBackupFile(event)">
-      <div class="storage-gauge" id="storage-gauge" title="Live database storage usage — click for details" onclick="showStorageDetails()" style="cursor:pointer"></div>
+      <div class="storage-gauge" id="storage-gauge" title="Google Drive backup" onclick="runDriveBackup(true)" style="cursor:pointer"></div>
       <div class="date-badge" id="date-badge"></div>
     </div>
   </header>
@@ -1374,7 +1432,7 @@ header {
        ====================================================== -->
   <div id="tab-dispatch" class="view">
     <div class="action-bar">
-      <input class="search-input" id="dispatch-search" type="text" placeholder="🔍  Search TID, merchant, tech, item, serial…" oninput="renderDispatch()">
+      <input class="search-input" id="dispatch-search" type="text" placeholder="🔍  Search TID, merchant, tech, item, serial…" oninput="debounced(renderDispatch)">
       <select class="filter-select" id="dispatch-filter-tech" onchange="renderDispatch()"><option value="">All Technicians</option></select>
       <select class="filter-select" id="dispatch-filter-itemtype" onchange="renderDispatch()"><option value="">All Item Types</option></select>
       <select class="filter-select" id="dispatch-filter-status" onchange="renderDispatch()">
@@ -1414,7 +1472,7 @@ header {
        ====================================================== -->
   <div id="tab-returns" class="view">
     <div class="action-bar">
-      <input class="search-input" id="return-search" type="text" placeholder="🔍  Search TID, merchant, tech, serial…" oninput="renderReturns()">
+      <input class="search-input" id="return-search" type="text" placeholder="🔍  Search TID, merchant, tech, serial…" oninput="debounced(renderReturns)">
       <select class="filter-select" id="return-filter-tech" onchange="renderReturns()"><option value="">All Technicians</option></select>
       <select class="filter-select" id="return-filter-itemtype" onchange="renderReturns()"><option value="">All Item Types</option></select>
       <select class="filter-select" id="return-filter-month" onchange="renderReturns()"><option value="">All Months</option></select>
@@ -1446,9 +1504,8 @@ header {
        BANK REQUESTS TAB
        ====================================================== -->
   <div id="tab-requests" class="view">
-    <div class="info-box">ℹ️ Requests entered by bank agents into the <strong>PARTS REQUEST</strong> Google Sheet appear here automatically (synced every ~45s).</span></div>
-    <div id="request-overdue-banner" style="display:none;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.35);color:#ff7070;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:13px;font-weight:600"></div>
-    <div class="kpi-grid" style="grid-template-columns:repeat(3,1fr);margin-bottom:20px;">
+    <div class="info-box">ℹ️ Requests entered by bank agents into the <strong>PARTS REQUEST</strong> Google Sheet appear here automatically (synced every ~15s).</span></div>
+        <div class="kpi-grid" style="grid-template-columns:repeat(3,1fr);margin-bottom:20px;">
       <div class="kpi-card warn">
         <div class="kpi-label">Pending Requests</div>
         <div class="kpi-value" id="req-kpi-pending">0</div>
@@ -1473,7 +1530,7 @@ header {
       <div id="request-pending-item-breakdown" style="padding:16px 20px;"></div>
     </div>
     <div class="action-bar">
-      <input class="search-input" id="request-search" type="text" placeholder="🔍  Search TID, serial, merchant, bank, agent…" oninput="renderRequests()">
+      <input class="search-input" id="request-search" type="text" placeholder="🔍  Search TID, serial, merchant, bank, agent…" oninput="debounced(renderRequests)">
       <select class="filter-select" id="request-filter-bank" onchange="renderRequests()"><option value="">All Banks</option></select>
       <select class="filter-select" id="request-filter-status" onchange="renderRequests()">
         <option value="">All Statuses</option>
@@ -1532,7 +1589,7 @@ header {
        ====================================================== -->
   <div id="tab-staff" class="view">
     <div class="action-bar">
-      <input class="search-input" id="staff-search" type="text" placeholder="🔍  Search name, area, role…" oninput="renderStaff()">
+      <input class="search-input" id="staff-search" type="text" placeholder="🔍  Search name, area, role…" oninput="debounced(renderStaff)">
       <select class="filter-select" id="staff-filter-role" onchange="renderStaff()">
         <option value="">All Roles</option>
         <option value="TECHNICIAN">Technicians</option>
@@ -1631,10 +1688,6 @@ header {
 <!-- Toast -->
 <div class="toast" id="toast">✅ <span id="toast-msg"></span></div>
 
-<!-- Overdue bank-request alert: bottom-right, non-blocking. Shown regardless
-     of which tab is open — see renderOverdueToast() — so an overdue request
-     never gets missed, without a disruptive full-screen popup. -->
-<div class="overdue-toast" id="overdue-toast"></div>
 
 <!-- ============================================================
      JAVASCRIPT
@@ -1764,8 +1817,8 @@ async function saveDb() {
       nextId:   db.nextId,
     });
   }
-  checkStorageAndMaybeWarn();
   scheduleLogSheetSync();
+  scheduleDriveBackup();
 }
 
 // Load db from Firestore on startup, then render
@@ -1775,7 +1828,7 @@ async function loadDb() {
       // Give Firestore 8 seconds, then stop waiting
       const data = await Promise.race([
         window._fbLoad(),
-        new Promise(resolve => setTimeout(() => resolve('__timeout__'), 8000))
+        new Promise(resolve => setTimeout(() => resolve('__timeout__'), 30000))
       ]);
       if (data === '__timeout__') {
         window._loadFailed = true; // block saves so we never overwrite the cloud with empty data
@@ -1793,6 +1846,7 @@ async function loadDb() {
   } catch (e) {
     console.error('loadDb failed:', e);
     window._loadFailed = true;
+    showToast('⚠️ Could not load cloud data — saving is disabled. ' + e.message, true);
   } finally {
     window._dbReady = true;
     // Always hide the overlay, no matter what happened above
@@ -1800,15 +1854,16 @@ async function loadDb() {
   }
 
   // Each render isolated so one failure can't block the rest
-  [renderOverview, renderDispatch, renderRequests, renderOverdueToast].forEach(fn => {
+  [renderOverview, renderDispatch, renderRequests].forEach(fn => {
     try { fn(); } catch (e) { console.error(fn.name + ' failed:', e); }
   });
 
   // Storage watchdog: check right away, then re-check periodically so
   // growth from OTHER devices' saves (picked up via onSnapshot) still
   // gets caught even if this terminal never calls saveDb() itself.
-  checkStorageAndMaybeWarn();
-  setInterval(checkStorageAndMaybeWarn, 5 * 60 * 1000);
+  showLastDriveBackup();
+  scheduleDriveBackup(5000);
+  setInterval(() => scheduleDriveBackup(0), 10 * 60 * 1000);
 
   // Log Sheet safety net: re-check every 2 min (no-op if nothing changed).
   scheduleLogSheetSync(3000);
@@ -1816,7 +1871,7 @@ async function loadDb() {
 
   // Now that db.requests is loaded, start polling the PARTS REQUEST sheet
   syncPartsRequestSheet();
-  setInterval(syncPartsRequestSheet, PARTS_SHEET_POLL_MS);
+  setInterval(() => { if (!document.hidden) syncPartsRequestSheet(); }, PARTS_SHEET_POLL_MS);
 
   // Also sync the moment this tab/window regains focus — e.g. someone
   // edited the sheet directly in another tab, then switched back here.
@@ -1836,14 +1891,10 @@ async function loadDb() {
     syncPartsRequestSheet();
   });
 
-  // Refresh the "time ago" labels on pending requests every minute, even
-  // when nothing new has synced from the sheet. The overdue alert refreshes
-  // unconditionally (it floats above every tab); the table itself only
-  // needs a repaint while it's actually the visible tab.
+  // Refresh the "time ago" labels while the Bank Requests tab is open
   setInterval(() => {
-    renderOverdueToast();
     const tab = document.getElementById('tab-requests');
-    if (tab && tab.classList.contains('active')) renderRequests();
+    if (tab && tab.classList.contains('active') && !document.hidden) renderRequests();
   }, 60000);
 }
 
@@ -2050,7 +2101,7 @@ function mergeSheetRequestsIntoDb(sheetRows, opts) {
     }
   });
   if (changed) {
-    renderOverview(); renderRequests();
+    renderActiveTab();
     saveRequestsToLocalStorage();
     // Bank Requests live only in the Google Sheet — never written to
     // Firebase. We still bump nextId in Firebase (it's a shared counter
@@ -2419,154 +2470,79 @@ function downloadBackup(silent) {
 }
 
 /* ============================================================
-   STORAGE WATCHDOG
-   ------------------------------------------------------------
-   Firestore hard-caps every single document at 1 MiB (1,048,576
-   bytes) — on EVERY plan, including the free Spark plan. That
-   1 MB-per-document ceiling is what this app will actually hit
-   first, long before the Spark plan's 1 GB *total project*
-   storage quota becomes relevant, because this app keeps its
-   entire live dataset (staff + dispatch + returns) in ONE
-   Firestore document ("cba_tracker/main"). Once that document
-   gets close to 1 MB, saves start failing outright.
-   This watchdog tracks that document's size, warns the user as
-   it climbs, and auto-saves a local backup + prompts data
-   cleanup once it gets dangerously close.
+   GOOGLE DRIVE BACKUP
+   A small Apps Script Web App (drive-backup-script.gs) saves the
+   full data into a "CBA Tracker Backups" folder in Google Drive:
+   one "latest" file plus one file per day. The files use the same
+   format as the Backup button, so "Restore Backup" can read them.
    ============================================================ */
-const FIRESTORE_DOC_LIMIT   = 1048576;            // Firestore's hard per-document cap (1 MiB), fixed regardless of billing plan
-const STORAGE_WARN_PCT      = 0.70;                // show a heads-up banner/modal
-const STORAGE_CRITICAL_PCT  = 0.85;                // auto-backup + strongly prompt cleanup
-const AUTO_BACKUP_COOLDOWN_MS = 6 * 60 * 60 * 1000; // don't auto-download more than once every 6h
-const WARNING_SNOOZE_MS       = 6 * 60 * 60 * 1000; // "Remind me later" snoozes the modal for 6h
+const DRIVE_BACKUP_URL   = 'https://script.google.com/macros/s/AKfycby8qqM-rZaI3klyoKWAy-CbR9B6D0ZYdEwo6gmQzYPDhtUKQwqodknaR-mt3bDpY6jp/exec';   // <-- paste the Web App /exec URL here
+const DRIVE_BACKUP_TOKEN = 'Thiran_1122';   // must match the script
 
-// Bytes of exactly what gets sent to Firestore (mirrors saveDb's payload).
-// Uses Blob to get an accurate UTF-8 byte count, not just JS string length.
-function getDbPayloadBytes() {
-  const payload = JSON.stringify({ staff: db.staff, dispatch: db.dispatch, returns: db.returns, nextId: db.nextId });
-  return new Blob([payload]).size;
-}
+let _driveTimer = null, _driveBusy = false;
 
-// Byte size of each top-level collection inside the Firestore payload, so
-// the user can see exactly what's eating the 1MB document limit before
-// deciding what to clear. Sorted largest-first.
-function getDbBreakdown() {
-  const parts = {
-    dispatch: db.dispatch,
-    returns:  db.returns,
-    staff:    db.staff,
+function backupPayload() {
+  return {
+    _backupType: 'CBA_TERMINAL_TRACKER_BACKUP', _version: 1,
+    exportedAt: new Date().toISOString(),
+    staff: db.staff, dispatch: db.dispatch, returns: db.returns,
+    requests: db.requests, nextId: db.nextId,
   };
-  const sizes = Object.entries(parts).map(([key, arr]) => ({
-    key,
-    count: arr.length,
-    bytes: new Blob([JSON.stringify(arr)]).size,
-  }));
-  sizes.sort((a, b) => b.bytes - a.bytes);
-  return sizes;
 }
 
-// Update the little header badge. Returns the current usage fraction (0-1).
-function renderStorageGauge() {
+function setDriveStatus(state, text) {
   const el = document.getElementById('storage-gauge');
-  if (!el || !window._dbReady) return null;
-  const bytes = getDbPayloadBytes();
-  const pct = bytes / FIRESTORE_DOC_LIMIT;
-  const kb = (bytes / 1024).toFixed(0);
-  const capKb = (FIRESTORE_DOC_LIMIT / 1024).toFixed(0);
-  let cls = 'ok', label = 'Healthy';
-  if (pct >= STORAGE_CRITICAL_PCT) { cls = 'critical'; label = 'Critical'; }
-  else if (pct >= STORAGE_WARN_PCT) { cls = 'warn'; label = 'High'; }
-  el.className = 'storage-gauge ' + cls;
-  el.textContent = `💽 ${kb}KB / ${capKb}KB · ${Math.round(pct * 100)}%`;
-  const breakdown = getDbBreakdown();
-  const breakdownLine = breakdown.map(b => `${b.key} ${(b.bytes/1024).toFixed(0)}KB (${b.count})`).join(' · ');
-  el.title = `Live database storage: ${label} (${Math.round(pct*100)}% of Firestore's 1MB per-document limit)\nBreakdown: ${breakdownLine}`;
-  return pct;
+  if (!el) return;
+  el.className = 'storage-gauge ' + state;
+  el.textContent = text;
+  el.title = 'Google Drive backup — click to back up now';
 }
 
-// Called after every save and periodically. Auto-backs-up and/or prompts
-// cleanup once usage crosses the warn/critical thresholds.
-function checkStorageAndMaybeWarn() {
-  const pct = renderStorageGauge();
-  if (pct == null || pct < STORAGE_WARN_PCT) return;
+function showLastDriveBackup() {
+  if (!DRIVE_BACKUP_URL) return setDriveStatus('warn', '☁️ Drive not set up');
+  const t = localStorage.getItem('cba_drive_last');
+  setDriveStatus(t ? 'ok' : 'warn', t
+    ? '☁️ Drive ' + new Date(+t).toLocaleString('en-GB', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' })
+    : '☁️ No Drive backup yet');
+}
 
-  const now = Date.now();
-  const snoozeUntil = parseInt(localStorage.getItem('cba_storage_snooze_until') || '0', 10);
+function scheduleDriveBackup(delayMs) {
+  if (!DRIVE_BACKUP_URL) return;
+  clearTimeout(_driveTimer);
+  _driveTimer = setTimeout(() => runDriveBackup(false), delayMs == null ? 30000 : delayMs);
+}
 
-  if (pct >= STORAGE_CRITICAL_PCT) {
-    const lastAuto = parseInt(localStorage.getItem('cba_storage_last_autobackup') || '0', 10);
-    if (now - lastAuto > AUTO_BACKUP_COOLDOWN_MS) {
-      const fname = downloadBackup(true);
-      localStorage.setItem('cba_storage_last_autobackup', String(now));
-      showToast('🚨 Storage nearly full — auto-backup saved: ' + fname, true);
-    }
-    if (now > snoozeUntil) openStorageWarningModal(pct, true);
-  } else if (now > snoozeUntil) {
-    openStorageWarningModal(pct, false);
+async function runDriveBackup(manual) {
+  if (!DRIVE_BACKUP_URL) {
+    if (manual) showToast('⚠️ Drive backup is not set up: paste the script URL into the file', true);
+    return;
   }
-}
-
-function snoozeStorageWarning() {
-  localStorage.setItem('cba_storage_snooze_until', String(Date.now() + WARNING_SNOOZE_MS));
-  closeModal();
-}
-
-// Lets the user open the storage breakdown/cleanup modal on demand (click
-// the header gauge) regardless of usage level or snooze state — the
-// automatic threshold-based popups below are separate from this.
-function showStorageDetails() {
-  const bytes = getDbPayloadBytes();
-  const pct = bytes / FIRESTORE_DOC_LIMIT;
-  openStorageWarningModal(pct, pct >= STORAGE_CRITICAL_PCT);
-}
-
-function openStorageWarningModal(pct, isCritical) {
-  const pctRound = Math.round(pct * 100);
-  const breakdown = getDbBreakdown();
-  const totalBytes = breakdown.reduce((sum, b) => sum + b.bytes, 0) || 1;
-  const barColors = { dispatch: '#3b7ff5', returns: '#10b981', staff: '#a78bfa' };
-  const barLabels  = { dispatch: '📤 Dispatch Log', returns: '📥 Return Log', staff: '👥 Staff List' };
-  const clearAction = { dispatch: "openClearModal('dispatch')", returns: "openClearModal('return')", staff: null };
-
-  const breakdownHtml = breakdown.map(b => {
-    const share = Math.round(b.bytes / totalBytes * 100);
-    const color = barColors[b.key] || '#64748b';
-    const action = clearAction[b.key];
-    return `
-      <div style="margin-bottom:10px">
-        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;margin-bottom:4px">
-          <span>${barLabels[b.key] || b.key} <span style="color:var(--text-dim)">(${b.count})</span></span>
-          <span style="display:flex;align-items:center;gap:8px">
-            <strong>${(b.bytes/1024).toFixed(0)}KB · ${share}%</strong>
-            ${action ? `<button class="btn btn-danger-outline btn-sm" style="padding:3px 8px;font-size:10.5px" onclick="closeModal();${action}">🗑 Clear</button>` : ''}
-          </span>
-        </div>
-        <div style="height:7px;border-radius:5px;background:var(--surface3);overflow:hidden">
-          <div style="height:100%;width:${share}%;background:${color}"></div>
-        </div>
-      </div>`;
-  }).join('');
-
-  document.getElementById('modal-title').innerHTML = isCritical
-    ? '🚨 Database Storage Nearly Full'
-    : '⚠️ Database Storage Getting High';
-  document.getElementById('modal-body').innerHTML = `
-    <div class="info-box" style="border-color:${isCritical ? 'var(--danger)' : '#f59e0b'};color:${isCritical ? '#fca5a5' : '#fbbf24'}">
-      The live database is at <strong>${pctRound}%</strong> of Firestore's 1&nbsp;MB per-document storage limit
-      (this limit is fixed on every Firebase plan, including the free Spark plan you're on — it's not the same
-      as the 1&nbsp;GB total project quota).
-      ${isCritical ? '<br><br>A backup file was just <strong>automatically saved</strong> to your computer so no history is lost.' : ''}
-      <br><br>Once this fills up completely, <strong>new dispatch, return, and staff entries will fail to save.</strong>
-      Please download a fresh backup and clear out old <strong>completed</strong> records below — items still
-      <strong>Pending</strong> or <strong>Overdue</strong> with a technician are never deleted by this.
-    </div>
-    <div class="section-label" style="margin-top:14px">📊 What's taking up space</div>
-    <div style="margin-bottom:6px">${breakdownHtml}</div>
-    <div class="modal-actions" style="flex-wrap:wrap;gap:8px">
-      <button class="btn btn-ghost" onclick="snoozeStorageWarning()">Remind Me Later</button>
-      <button class="btn btn-backup" onclick="downloadBackup()">💾 Backup Now</button>
-      <button class="btn btn-danger-outline" onclick="closeModal();openClearModal('returned')">🗑 Clear Completed (Returned) Records</button>
-    </div>`;
-  document.getElementById('modal-overlay').classList.add('open');
+  if (window._loadFailed || !window._dbReady || window._restoreInProgress) return;
+  if (_driveBusy) return scheduleDriveBackup();
+  const payload = backupPayload();
+  const content = JSON.stringify({ ...payload, exportedAt: '' });
+  if (!manual && content === window._driveLastContent) return;
+  _driveBusy = true;
+  try {
+    const res = await fetch(DRIVE_BACKUP_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ token: DRIVE_BACKUP_TOKEN, backup: payload }),
+    });
+    const out = await res.json();
+    if (!out.ok) throw new Error(out.error || 'not confirmed');
+    window._driveLastContent = content;
+    localStorage.setItem('cba_drive_last', Date.now());
+    showLastDriveBackup();
+    if (manual) showToast('☁️ Backup saved to Google Drive');
+  } catch (e) {
+    console.error('Drive backup failed:', e);
+    setDriveStatus('critical', '☁️ Drive backup failed');
+    if (manual) showToast('⚠️ Drive backup failed: ' + e.message, true);
+    scheduleDriveBackup(5 * 60 * 1000);
+  } finally {
+    _driveBusy = false;
+  }
 }
 
 // Open the file picker so the user can choose a backup file to view.
@@ -2994,6 +2970,20 @@ function linkedDesc(r) {
   return (match && match.desc) || '';
 }
 
+// Lookup table of the Return Log, rebuilt at most once per screen update
+let _retIdx = null;
+function returnIndex() {
+  if (_retIdx && _retIdx.src === db.returns && _retIdx.len === db.returns.length) return _retIdx;
+  const serials = new Set(), tids = new Map();
+  db.returns.forEach(r => {
+    if (r.serial) serials.add(r.serial);
+    if (r.tid) { if (!tids.has(r.tid)) tids.set(r.tid, []); tids.get(r.tid).push(r.itemType); }
+  });
+  _retIdx = { src: db.returns, len: db.returns.length, serials, tids };
+  setTimeout(() => { _retIdx = null; }, 0);
+  return _retIdx;
+}
+
 function getStatus(item) {
   // A TID can have several different items dispatched against it (terminal,
   // battery, cable, etc.), each returned separately — so a return record
@@ -3001,10 +2991,10 @@ function getStatus(item) {
   // specific item coming back. Matching on TID alone would incorrectly mark
   // every sibling item under that TID as returned the moment any one of
   // them was.
-  const returned = db.returns.some(r =>
-    (item.serial && r.serial === item.serial) ||
-    (item.tid && r.tid === item.tid && sameItemType(r.itemType, item.itemType))
-  );
+  const idx = returnIndex();
+  const sameTid = item.tid ? idx.tids.get(item.tid) : null;
+  const returned = (item.serial && idx.serials.has(item.serial)) ||
+    (sameTid && sameTid.some(type => sameItemType(type, item.itemType)));
   if (returned) return 'RETURNED';
   const t = new Date(); t.setHours(0,0,0,0);
   if (!item.dueDate) return 'PENDING';
@@ -3018,106 +3008,17 @@ function fmtDate(d) {
   return dt.toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'});
 }
 
-// Returns { key, text, level, overdue } describing how long ago `iso` was,
-// for showing an "age" indicator on pending requests. `overdue` flips true
-// once a request has been waiting 1+ hour, which is when it should show
-// red with a warning message so it can't be missed.
-const REQUEST_OVERDUE_MS = 60 * 60 * 1000; // 1 hour
+// How long ago a request arrived (shown as neutral information only)
 function timeAgo(iso) {
-  if (!iso) return { key: 0, text: '—', level: 'ok', overdue: false };
-  const then = new Date(iso).getTime();
-  if (isNaN(then)) return { key: 0, text: '—', level: 'ok', overdue: false };
-  const ms   = Math.max(0, Date.now() - then);
-  const mins = Math.floor(ms / 60000);
-  const hrs  = Math.floor(mins / 60);
-  const days = Math.floor(hrs / 24);
-  let text;
-  if (days > 0)       text = `${days}d ${hrs % 24}h ago`;
-  else if (hrs > 0)   text = `${hrs}h ${mins % 60}m ago`;
-  else if (mins > 0)  text = `${mins}m ago`;
-  else                text = 'just now';
-  const overdue = ms >= REQUEST_OVERDUE_MS;
-  const level   = overdue ? 'danger' : mins >= 30 ? 'warn' : 'ok';
-  return { key: then, text, level, overdue };
+  const then = iso ? new Date(iso).getTime() : NaN;
+  if (isNaN(then)) return { key: 0, text: '—' };
+  const mins = Math.floor(Math.max(0, Date.now() - then) / 60000);
+  const hrs = Math.floor(mins / 60), days = Math.floor(hrs / 24);
+  const text = days ? `${days}d ${hrs % 24}h ago` : hrs ? `${hrs}h ${mins % 60}m ago` : mins ? `${mins}m ago` : 'just now';
+  return { key: then, text };
 }
-
-// Age of a single bank request = time since it was first seen by this app
-// (falls back to its DATE field, anchored to UTC, for older records logged
-// before FIRST SEEN was tracked). Shared by the Bank Requests table and the
-// floating overdue alert below, so both always agree.
 function requestAgeOf(r) {
   return timeAgo(r.firstSeenAt || (r.date ? r.date+'T00:00:00Z' : null));
-}
-
-function getOverdueRequests() {
-  return (db.requests || []).filter(r =>
-    (r.status || 'PENDING') === 'PENDING' && requestAgeOf(r).overdue
-  );
-}
-
-/* ============================================================
-   OVERDUE BANK REQUEST ALERT (floating, bottom-right)
-   Runs independently of which tab is open (see the polling
-   intervals in loadDb/syncPartsRequestSheet) so an overdue
-   request is never missed — but as a small dismissible corner
-   card, not a blocking modal, so it never interrupts other work.
-   Dismissing only snoozes the *current* overdue requests; a
-   newly-overdue request (or this same one, if it were ever
-   un-dismissed by going PENDING again) will still trigger a
-   fresh alert.
-   ============================================================ */
-window._dismissedOverdueIds = window._dismissedOverdueIds || new Set();
-
-function renderOverdueToast() {
-  const box = document.getElementById('overdue-toast');
-  if (box) { box.classList.remove('show'); box.innerHTML = ''; }
-
-  const overdue = getOverdueRequests();
-  const liveIds = new Set(overdue.map(r => r.id));
-  // Forget dismissals for requests that are no longer overdue, so an old
-  // dismissal can never suppress a different, later overdue request.
-  window._dismissedOverdueIds.forEach(id => {
-    if (!liveIds.has(id)) window._dismissedOverdueIds.delete(id);
-  });
-
-  const visible = overdue.filter(r => !window._dismissedOverdueIds.has(r.id));
-  if (!visible.length) { box.classList.remove('show'); box.innerHTML = ''; return; }
-
-  const shown = visible.slice(0, 3);
-  const extra = visible.length - shown.length;
-  const itemsHtml = shown.map(r => `
-    <div class="overdue-toast-item">
-      <div class="overdue-toast-item-main">
-        <div class="overdue-toast-item-tid">${esc(r.bank||'—')} · ${esc(r.tid||'—')}</div>
-        <div class="overdue-toast-item-sub">${esc(r.merchant||'—')} — ${esc(r.itemType||'—')}</div>
-      </div>
-      <div class="overdue-toast-item-age">⏱ ${requestAgeOf(r).text}</div>
-    </div>`).join('');
-
-  box.innerHTML = `
-    <div class="overdue-toast-card">
-      <div class="overdue-toast-head">🚨 Bank Request${visible.length!==1?'s':''} Overdue</div>
-      <div class="overdue-toast-desc">${visible.length} request${visible.length!==1?'s have':' has'} been PENDING for over 1 hour — please action ${visible.length!==1?'them':'it'} now:</div>
-      <div class="overdue-toast-list">${itemsHtml}</div>
-      ${extra > 0 ? `<div class="overdue-toast-more">+ ${extra} more overdue</div>` : ''}
-      <div class="overdue-toast-actions">
-        <button class="overdue-toast-btn" onclick="dismissOverdueToast()">Dismiss</button>
-        <button class="overdue-toast-btn overdue-toast-btn-primary" onclick="goToOverdueRequests()">📋 View Bank Requests</button>
-      </div>
-    </div>`;
-  box.classList.add('show');
-}
-
-function dismissOverdueToast() {
-  getOverdueRequests().forEach(r => window._dismissedOverdueIds.add(r.id));
-  renderOverdueToast();
-}
-
-function goToOverdueRequests() {
-  const btn = document.querySelector('.tab-btn[onclick*="\'requests\'"]');
-  if (btn) switchTab('requests', btn);
-  const box = document.getElementById('overdue-toast');
-  if (box) { box.classList.remove('show'); box.innerHTML = ''; }
 }
 
 function monthKey(d) {
@@ -3171,6 +3072,14 @@ function switchTab(tab, btn) {
   else if (tab === 'outstanding') renderOutstanding();
   else if (tab === 'staff')       renderStaff();
   else if (tab === 'overview')    renderOverview();
+}
+
+// Redraw only the tab the user is looking at
+function renderActiveTab() {
+  const id = (document.querySelector('.view.active') || {}).id;
+  const fn = { 'tab-overview': renderOverview, 'tab-dispatch': renderDispatch, 'tab-returns': renderReturns,
+               'tab-requests': renderRequests, 'tab-outstanding': renderOutstanding, 'tab-staff': renderStaff }[id];
+  if (fn) fn();
 }
 
 /* ============================================================
@@ -3228,6 +3137,7 @@ function renderOverview() {
             <div class="bar-label" title="${esc(t)}">${esc(t)}</div>
             <div class="bar-val" style="color:${col}">${c}</div>
           </div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.round(c/mx*100)}%;background:${col}"></div></div>
         </div>`;
       }).join('')}</div>`
     : '<div class="empty-state"><div class="icon">✅</div><p>All items returned — nothing outstanding!</p></div>';
@@ -3687,19 +3597,6 @@ function renderRequests() {
   // devices in different timezones.
   const ageOf = requestAgeOf;
 
-  // Warn banner: any PENDING request waiting 1+ hour, regardless of the
-  // current search/filter/bank selection, so it's never accidentally hidden.
-  const overdueCount = db.requests.filter(r => (r.status||'PENDING')==='PENDING' && ageOf(r).overdue).length;
-  const banner = document.getElementById('request-overdue-banner');
-  if (banner) {
-    if (overdueCount > 0) {
-      banner.style.display = '';
-      banner.textContent = `🚨 ${overdueCount} request${overdueCount!==1?'s have':' has'} been PENDING for over 1 hour — please action ${overdueCount!==1?'them':'it'} now.`;
-    } else {
-      banner.style.display = 'none';
-    }
-  }
-
   // Pending requests: oldest (most overdue) first, so they float to the top.
   // Handed-over requests: most recently completed first.
   const sorted = [...rows].sort((a, b) => {
@@ -3710,8 +3607,6 @@ function renderRequests() {
     return aPending ? aKey - bKey : bKey - aKey;
   });
 
-  const levelColor = { ok: 'var(--text-dim)', warn: 'var(--warn)', danger: 'var(--danger)' };
-
   document.getElementById('request-tbody').innerHTML = sorted.length ? sorted.map(r => {
     const idx = db.requests.indexOf(r);
     const handed = r.status === 'HANDED_OVER';
@@ -3720,7 +3615,7 @@ function renderRequests() {
     const label = handed ? 'HANDED OVER' : 'PENDING';
     const age = ageOf(r);
     const ageHtml = !handed
-      ? `<div style="font-size:9px;font-weight:${age.overdue?700:600};color:${levelColor[age.level]};margin-top:2px">⏱ ${age.text}</div>${age.overdue ? `<div style="font-size:9px;font-weight:700;color:var(--danger);margin-top:1px">🚨 Over 1hr!</div>` : ''}`
+      ? `<div style="font-size:9px;color:var(--text-dim);margin-top:2px">⏱ ${age.text}</div>`
       : '';
     // The sheet's DATE column is typed by hand by the bank agent and can be
     // blank, mistyped, or simply not the day the request actually landed —
@@ -3736,7 +3631,7 @@ function renderRequests() {
     const showTypedNote = seenDateStr && r.date && seenDateStr !== typedDateStr;
     const dateHtml = primaryDate
       + (showTypedNote ? `<div style="font-size:9px;color:var(--text-dim);margin-top:1px" title="Date typed in the sheet by the agent">📝 ${typedDateStr}</div>` : '');
-    return `<tr${age.overdue && !handed ? ' style="background:rgba(239,68,68,0.06)"' : ''}>
+    return `<tr>
       <td class="mono">${dateHtml}${ageHtml}</td>
       <td class="mono text-accent">${esc(r.tid||'—')}</td>
       <td class="mono text-dim">${esc(r.serial||'—')}</td>
@@ -3760,9 +3655,6 @@ function renderRequests() {
     </tr>`;
   }).join('') : `<tr><td colspan="14"><div class="empty-state"><div class="icon">📨</div><p>No bank agent requests logged yet.</p></div></td></tr>`;
 
-  // Keep the floating overdue alert (visible from any tab) in sync with
-  // whatever just changed here — new sync, status toggle, edit, delete...
-  renderOverdueToast();
   refreshScrollHint('request-scroll-wrap', 'request-scroll-hint');
 }
 
@@ -5746,6 +5638,19 @@ updateClock(); setInterval(updateClock, 30000);
    ============================================================ */
 document.addEventListener('keydown', function(e) {
   if (e.key === 'Escape') { closeModal(); closePwModal(); closeExportModal(); closePdfModal(); closeRowPwPrompt(); closeRowTogglePrompt(); closeBackupView(); }
+});
+
+const _debounce = new Map();
+function debounced(fn) {
+  clearTimeout(_debounce.get(fn));
+  _debounce.set(fn, setTimeout(fn, 180));
+}
+
+// Close the Data menu after a choice or an outside click
+document.addEventListener('click', e => {
+  document.querySelectorAll('details.menu[open]').forEach(m => {
+    if (!m.contains(e.target) || e.target.closest('.menu-list button')) m.open = false;
+  });
 });
 
 /* ============================================================
