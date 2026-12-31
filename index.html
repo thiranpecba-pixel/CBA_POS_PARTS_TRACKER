@@ -3060,6 +3060,9 @@ function openQuickReturn(uid) {
       Sent: ${fmtDate(d.date)}
     </div>
     <div class="form-grid">
+      <div class="form-group full"><label class="form-label">Type the ${d.tid ? 'TID' : 'Serial No.'} to confirm *</label>
+        <input class="form-input" type="text" id="q-tid" autocomplete="off" placeholder="Type or scan it">
+        <div class="form-hint" id="q-tid-hint"></div></div>
       <div class="form-group"><label class="form-label">Condition</label>
         <select class="form-select" id="q-condition">${['Broken','Faulty','Dead','Damaged','Other'].map(c=>`<option>${c}</option>`).join('')}</select></div>
       <div class="form-group"><label class="form-label">Entered By</label>
@@ -3069,16 +3072,29 @@ function openQuickReturn(uid) {
     </div>
     <div class="modal-actions">
       <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-primary" id="q-confirm">✅ Confirm Return</button>
+      <button class="btn btn-primary" id="q-confirm" disabled style="opacity:0.45">✅ Confirm Return</button>
     </div>`;
-  document.getElementById('q-confirm').onclick = () => confirmQuickReturn(uid);
+  const btn = document.getElementById('q-confirm'), inp = document.getElementById('q-tid');
+  btn.onclick = () => confirmQuickReturn(uid);
+  inp.oninput = () => {
+    const ok = tidConfirmed(d, inp.value);
+    btn.disabled = !ok; btn.style.opacity = ok ? 1 : 0.45;
+    const hint = document.getElementById('q-tid-hint');
+    hint.style.color = ok ? 'var(--success)' : 'var(--danger)';
+    hint.textContent = !inp.value.trim() ? '' : ok ? '✅ Matches' : '❌ Does not match';
+  };
+  inp.onkeydown = ev => { if (ev.key === 'Enter' && !btn.disabled) confirmQuickReturn(uid); };
   document.getElementById('modal-overlay').classList.add('open');
+  setTimeout(() => inp.focus(), 50);
 }
+
+const tidConfirmed = (d, typed) => looseEq(typed, d.tid || d.serial);
 
 function confirmQuickReturn(uid) {
   const d = db.dispatch.find(x => x.uid === uid);
   // checked again here: double-click, or another computer returned it meanwhile
   if (!d || getStatus(d) === 'RETURNED') { closeModal(); showToast('Already returned', true); renderDispatch(); return; }
+  if (!tidConfirmed(d, document.getElementById('q-tid').value)) { showToast('TID does not match', true); return; }
   const today = localToday();
   if (d.date && today < d.date) { showToast('Dispatch date is in the future. Please correct it first.', true); return; }
   const g = id => document.getElementById(id).value;
@@ -3104,8 +3120,51 @@ function removeReturn(uid) {
   showToast('↶ Return undone. Item is pending again.');
 }
 
+const unmatchedReturns = () => db.returns.filter(r => !returnIndex().used.has(r));
+
+// uids = the unmatched rows to delete
+function askDeleteUnmatched(uids) {
+  if (window._loadFailed) { showToast('Cloud data was not loaded. Refresh the page.', true); return; }
+  const list = unmatchedReturns().filter(r => uids.includes(r.uid));
+  if (!list.length) { showToast('No unmatched returns to delete'); return; }
+  closeModal();
+  document.getElementById('pw-title').innerHTML = `🗑 Delete ${list.length} Unmatched Return${list.length===1?'':'s'}`;
+  document.getElementById('pw-body').innerHTML = `
+    <div class="warn-box">⚠️ A backup file is downloaded first, then these rows are deleted. If many rows are listed, check that the Dispatch Log is complete before deleting.</div>
+    <div style="max-height:180px;overflow:auto;margin-bottom:14px">${list.map(r => `<div class="mono" style="padding:3px 0">${esc(r.tid || r.serial || '—')} · ${esc(r.itemType || '—')} · ${fmtDate(r.date)} · ${esc(r.tech || '—')}</div>`).join('')}</div>
+    <div class="section-label">🔐 Admin Password</div>
+    <input class="form-input" type="password" id="pw-field" autocomplete="off">
+    <div class="pw-error-msg" id="pw-err">❌ Incorrect password. Access denied.</div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closePwModal()">Cancel</button>
+      <button class="btn btn-danger-solid" id="du-confirm">🗑 Delete</button>
+    </div>`;
+  const run = () => deleteUnmatched(list.map(r => r.uid));
+  document.getElementById('du-confirm').onclick = run;
+  document.getElementById('pw-field').onkeydown = ev => { if (ev.key === 'Enter') run(); };
+  document.getElementById('pw-overlay').classList.add('open');
+  setTimeout(() => document.getElementById('pw-field').focus(), 80);
+}
+
+function deleteUnmatched(uids) {
+  const field = document.getElementById('pw-field');
+  if (field.value !== ADMIN_PASSWORD) {
+    document.getElementById('pw-err').style.display = 'block';
+    field.value = ''; return;
+  }
+  // checked again: a row may have been fixed on another computer meanwhile
+  const gone = new Set(unmatchedReturns().filter(r => uids.includes(r.uid)));
+  if (gone.size) {
+    downloadBackup(true);
+    db.returns = db.returns.filter(r => !gone.has(r));
+  }
+  closePwModal(); renderOverview(); renderActiveTab(); saveDb();
+  showToast(`🗑 ${gone.size} unmatched return${gone.size===1?'':'s'} deleted`);
+}
+
 function undoReturn(uid) {
   const r = db.returns.find(x => x.uid === uid);
+  if (r && !returnIndex().used.has(r)) return askDeleteUnmatched([uid]);
   if (r && confirm(`Undo this return?\n\n${r.tid || r.serial} · ${r.itemType || '—'} · ${r.tech || '—'}\nReturned: ${fmtDate(r.date)}`)) removeReturn(uid);
 }
 
@@ -3438,7 +3497,7 @@ function showOrphanReturns() {
           </div>
         </div>
         <button class="btn btn-primary" style="font-size:11px;padding:6px 10px" onclick="closeModal();openEditModal('return',${idx})">✏️ Fix This Entry</button>
-        <button class="btn btn-danger-outline btn-sm" onclick="undoReturn('${esc(r.uid)}')">🗑 Remove</button>
+        <button class="btn btn-danger-outline btn-sm" onclick="askDeleteUnmatched(['${esc(r.uid)}'])">🗑 Delete</button>
       </div>
       ${isDuplicate ? `<div style="margin-top:8px;font-size:11px;color:var(--warn)">⚠️ This TID/Serial appears ${dupes.length} times in the Return Log — looks like a duplicate entry. Consider editing/removing the extra one.</div>` : ''}
       ${suggestion ? `<div style="margin-top:8px;font-size:11px;color:var(--text-muted)">💡 Closest dispatch TID on record: <strong>${esc(suggestion.dispatch.tid)}</strong> (dispatched to ${esc(suggestion.dispatch.tech||'—')}) — possible typo?</div>` : ''}
@@ -3453,6 +3512,7 @@ function showOrphanReturns() {
     ${rows}
     <div class="modal-actions">
       <button class="btn btn-ghost" onclick="closeModal()">Close</button>
+      <button class="btn btn-danger-solid" onclick="askDeleteUnmatched(unmatchedReturns().map(r => r.uid))">🗑 Delete All Unmatched</button>
     </div>`;
   document.getElementById('modal-overlay').classList.add('open');
 }
